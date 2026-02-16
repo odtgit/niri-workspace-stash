@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DATA_DIR="$HOME/.local/share/niri-workspace"
+
+usage() {
+    echo "Usage: niri-workspace <save|close|save-close|restore|list> [name]"
+    echo
+    echo "  save [name]       Save windows on current workspace (default name: workspace index)"
+    echo "  close             Close all windows on current workspace"
+    echo "  save-close [name] Save then close all windows on current workspace"
+    echo "  restore [name]    Restore previously saved windows (default: current workspace)"
+    echo "  list              List saved workspaces"
+    exit 1
+}
+
+get_current_workspace() {
+    # Returns "id idx name" of the focused workspace
+    niri msg -j workspaces | jq -r '.[] | select(.is_focused) | "\(.id) \(.idx) \(.name // "")"'
+}
+
+get_workspace_label() {
+    local idx="$1" name="$2"
+    if [[ -n "$name" ]]; then
+        echo "$name"
+    else
+        echo "$idx"
+    fi
+}
+
+# Find the .desktop file for a given app_id
+find_desktop_file() {
+    local app_id="$1"
+    local desktop_dirs=("$HOME/.local/share/applications" /usr/share/applications /var/lib/flatpak/exports/share/applications "$HOME/.local/share/flatpak/exports/share/applications")
+    local lower_app_id="${app_id,,}"
+
+    # Normalize Edge PWA app_ids: msedge-_hash-Default -> msedge-hash-Default
+    local normalized="${lower_app_id/msedge-_/msedge-}"
+
+    # Try exact match on filename first (both original and normalized)
+    for dir in "${desktop_dirs[@]}"; do
+        [[ -d "$dir" ]] || continue
+        while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+            local stem
+            stem=$(basename "$f" .desktop)
+            if [[ "${stem,,}" == "$lower_app_id" || "${stem,,}" == "$normalized" ]]; then
+                echo "$f"
+                return 0
+            fi
+        done < <(find "$dir" -maxdepth 1 -name '*.desktop' 2>/dev/null)
+    done
+
+    # Try matching StartupWMClass
+    for dir in "${desktop_dirs[@]}"; do
+        [[ -d "$dir" ]] || continue
+        while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+            local wmclass
+            wmclass=$(grep -i '^StartupWMClass=' "$f" 2>/dev/null | head -1 | cut -d= -f2-)
+            if [[ "${wmclass,,}" == "$lower_app_id" ]]; then
+                echo "$f"
+                return 0
+            fi
+        done < <(find "$dir" -name '*.desktop' 2>/dev/null)
+    done
+
+    # Try partial match on filename
+    for dir in "${desktop_dirs[@]}"; do
+        [[ -d "$dir" ]] || continue
+        while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+            local stem
+            stem=$(basename "$f" .desktop)
+            if [[ "${stem,,}" == *"$lower_app_id"* || "${stem,,}" == *"$normalized"* ]]; then
+                echo "$f"
+                return 0
+            fi
+        done < <(find "$dir" -name '*.desktop' 2>/dev/null)
+    done
+
+    return 1
+}
+
+cmd_save() {
+    local label="${1:-}"
+    local ws_info ws_id ws_idx ws_name
+    read -r ws_id ws_idx ws_name <<< "$(get_current_workspace)"
+
+    if [[ -z "$label" ]]; then
+        label=$(get_workspace_label "$ws_idx" "$ws_name")
+    fi
+
+    mkdir -p "$DATA_DIR"
+
+    local windows
+    windows=$(niri msg -j windows | jq --argjson ws_id "$ws_id" '[.[] | select(.workspace_id == $ws_id)]')
+    local count
+    count=$(echo "$windows" | jq 'length')
+
+    if [[ "$count" -eq 0 ]]; then
+        echo "No windows on current workspace"
+        return 0
+    fi
+
+    # Group by app_id with count
+    local app_ids
+    app_ids=$(echo "$windows" | jq -r '[.[].app_id // empty] | unique | .[]')
+
+    local entries="[]"
+    while IFS= read -r app_id; do
+        [[ -z "$app_id" ]] && continue
+        local desktop_file=""
+        desktop_file=$(find_desktop_file "$app_id" 2>/dev/null) || true
+
+        local app_count is_floating
+        app_count=$(echo "$windows" | jq --arg aid "$app_id" '[.[] | select(.app_id == $aid)] | length')
+        is_floating=$(echo "$windows" | jq --arg aid "$app_id" '[.[] | select(.app_id == $aid)][0].is_floating')
+
+        entries=$(echo "$entries" | jq \
+            --arg app_id "$app_id" \
+            --arg desktop_file "$desktop_file" \
+            --argjson is_floating "$is_floating" \
+            --argjson count "$app_count" \
+            '. + [{"app_id": $app_id, "desktop_file": $desktop_file, "is_floating": $is_floating, "count": $count}]')
+    done <<< "$app_ids"
+
+    echo "$entries" | jq '.' > "$DATA_DIR/$label.json"
+    echo "Saved $count windows ($(echo "$entries" | jq 'length') unique apps) to $label"
+}
+
+cmd_close() {
+    local ws_id="${1:-}"
+    if [[ -z "$ws_id" ]]; then
+        read -r ws_id _ _ <<< "$(get_current_workspace)"
+    fi
+
+    local ids
+    ids=$(niri msg -j windows | jq -r --argjson ws_id "$ws_id" '.[] | select(.workspace_id == $ws_id) | .id')
+
+    if [[ -z "$ids" ]]; then
+        echo "No windows on current workspace"
+        return 0
+    fi
+
+    # Collect all IDs first, then close them all
+    local id_array=()
+    while IFS= read -r id; do
+        [[ -z "$id" ]] && continue
+        id_array+=("$id")
+    done <<< "$ids"
+
+    for id in "${id_array[@]}"; do
+        niri msg action close-window --id "$id" &>/dev/null &
+    done
+    wait
+
+    echo "Closed ${#id_array[@]} windows"
+}
+
+cmd_restore() {
+    local label="${1:-}"
+    if [[ -z "$label" ]]; then
+        local ws_idx ws_name
+        read -r _ ws_idx ws_name <<< "$(get_current_workspace)"
+        label=$(get_workspace_label "$ws_idx" "$ws_name")
+    fi
+
+    local file="$DATA_DIR/$label.json"
+    if [[ ! -f "$file" ]]; then
+        echo "Error: no saved workspace '$label'" >&2
+        echo "Available: $(cmd_list_raw)" >&2
+        exit 1
+    fi
+
+    local entries
+    entries=$(cat "$file")
+    local count
+    count=$(echo "$entries" | jq 'length')
+
+    echo "Restoring $count apps..."
+
+    for i in $(seq 0 $((count - 1))); do
+        local app_id desktop_file app_count
+        app_id=$(echo "$entries" | jq -r ".[$i].app_id")
+        desktop_file=$(echo "$entries" | jq -r ".[$i].desktop_file")
+        app_count=$(echo "$entries" | jq -r ".[$i].count // 1")
+
+        for _ in $(seq 1 "$app_count"); do
+            if [[ -n "$desktop_file" && "$desktop_file" != "null" && -f "$desktop_file" ]]; then
+                local desktop_id
+                desktop_id=$(basename "$desktop_file")
+                echo "  Launching $app_id via $desktop_id"
+                gtk-launch "$desktop_id" &>/dev/null &
+            else
+                echo "  Launching $app_id directly"
+                "$app_id" &>/dev/null &
+            fi
+            disown
+        done
+    done
+
+    rm "$file"
+    echo "Done"
+}
+
+cmd_list_raw() {
+    if [[ ! -d "$DATA_DIR" ]]; then
+        return
+    fi
+    for f in "$DATA_DIR"/*.json; do
+        [[ -f "$f" ]] || continue
+        basename "$f" .json
+    done
+}
+
+cmd_list() {
+    if [[ ! -d "$DATA_DIR" ]]; then
+        echo "No saved workspaces"
+        exit 0
+    fi
+
+    local found=false
+    for f in "$DATA_DIR"/*.json; do
+        [[ -f "$f" ]] || continue
+        found=true
+        local name
+        name=$(basename "$f" .json)
+        local count
+        count=$(jq 'length' "$f")
+        local apps
+        apps=$(jq -r '.[].app_id' "$f" | paste -sd, -)
+        echo "  $name ($count apps): $apps"
+    done
+
+    if ! $found; then
+        echo "No saved workspaces"
+    fi
+}
+
+cmd_save_close() {
+    local label="${1:-}"
+    local ws_id ws_idx ws_name
+    read -r ws_id ws_idx ws_name <<< "$(get_current_workspace)"
+
+    if [[ -z "$label" ]]; then
+        label=$(get_workspace_label "$ws_idx" "$ws_name")
+    fi
+
+    cmd_save "$label"
+    cmd_close "$ws_id"
+}
+
+[[ $# -lt 1 ]] && usage
+
+case "$1" in
+    save)       cmd_save "${2:-}" ;;
+    close)      cmd_close ;;
+    save-close) cmd_save_close "${2:-}" ;;
+    restore)    cmd_restore "${2:-}" ;;
+    list)       cmd_list ;;
+    *)          usage ;;
+esac
