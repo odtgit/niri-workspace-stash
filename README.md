@@ -6,9 +6,9 @@ Save all windows on a workspace, close them, and restore them later — like a w
 
 ## Features
 
-- **Save** windows on the current workspace with app detection
+- **Save** windows on the current workspace with full layout data (column positions, sizes, floating coordinates)
 - **Close** all windows on a workspace in parallel
-- **Restore** saved windows, launching the correct number of instances per app
+- **Restore** saved windows with layout — column grouping, window sizes, column ordering, and floating window positions
 - **Auto-cleanup** — save files are deleted after restore to prevent loops
 - **PWA support** — detects Edge and Chrome PWAs (Teams, Outlook, YouTube, etc.)
 - **Desktop file resolution** — matches `app_id` → `.desktop` files via filename, `StartupWMClass`, and partial matching
@@ -18,6 +18,7 @@ Save all windows on a workspace, close them, and restore them later — like a w
 
 - `bash`
 - `jq`
+- `bc`
 - `niri` (with IPC socket)
 - `gtk-launch` (from `gtk3` or `gtk4`)
 
@@ -57,28 +58,49 @@ binds {
 ## How it works
 
 1. **Save** queries `niri msg -j windows` and `niri msg -j workspaces` to get all windows on the focused workspace
-2. Groups windows by `app_id`, records the count per app, and resolves each to a `.desktop` file
-3. Writes a JSON file to `~/.local/share/niri-workspace/<name>.json`
+2. Records each window individually with layout data: column index, tile index within column, tile size, and floating position
+3. Resolves each `app_id` to a `.desktop` file and writes a JSON file to `~/.local/share/niri-workspace/<name>.json`
 4. **Close** collects all window IDs on the workspace and fires `close-window` for each in parallel
-5. **Restore** reads the JSON, launches each app the saved number of times via `gtk-launch`, then deletes the save file
+5. **Restore** reads the JSON, launches each app via `gtk-launch`, waits for windows to appear (polling up to 10s), then applies layout:
+   - Groups windows into columns via `consume-or-expel-window-right`
+   - Sets window widths and heights via `set-window-width`/`set-window-height`
+   - Reorders columns to saved positions via `move-column-to-index`
+   - Positions floating windows via `move-floating-window`
 
 ### Save format
 
 ```json
-[
-  {
-    "app_id": "Alacritty",
-    "desktop_file": "/usr/share/applications/Alacritty.desktop",
-    "is_floating": false,
-    "count": 3
-  },
-  {
-    "app_id": "msedge-_cifhbcnohmdccbgoicgdjpfamggdegmo-Default",
-    "desktop_file": "/home/user/.local/share/applications/msedge-cifhbcnohmdccbgoicgdjpfamggdegmo-Default.desktop",
-    "is_floating": false,
-    "count": 1
-  }
-]
+{
+  "windows": [
+    {
+      "app_id": "Alacritty",
+      "desktop_file": "/usr/share/applications/Alacritty.desktop",
+      "is_floating": false,
+      "column_index": 1,
+      "tile_index": 1,
+      "width": 960,
+      "height": 800
+    },
+    {
+      "app_id": "Alacritty",
+      "desktop_file": "/usr/share/applications/Alacritty.desktop",
+      "is_floating": false,
+      "column_index": 1,
+      "tile_index": 2,
+      "width": 960,
+      "height": 400
+    },
+    {
+      "app_id": "firefox",
+      "desktop_file": "/usr/share/applications/firefox.desktop",
+      "is_floating": false,
+      "column_index": 2,
+      "tile_index": 1,
+      "width": 1200,
+      "height": 800
+    }
+  ]
+}
 ```
 
 ### App detection
@@ -97,7 +119,8 @@ Search order: `~/.local/share/applications` → `/usr/share/applications` → Fl
 
 - Restored windows open on whatever workspace is default for the app, not necessarily the workspace you're on — configure with niri window rules if needed
 - Terminal sessions (tmux, etc.) are not restored — only the terminal app itself is relaunched
-- Window sizes and positions are not restored (apps open at their default size)
+- Layout restore is best-effort — apps that take longer than 10s to open may miss layout application
+- Window matching is by `app_id`, so multiple instances of the same app are assigned greedily (order may differ from original)
 
 ## License
 
