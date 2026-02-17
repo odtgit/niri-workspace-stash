@@ -2,6 +2,8 @@
 set -euo pipefail
 
 DATA_DIR="$HOME/.local/share/niri-workspace"
+WAIT_TIMEOUT=10
+WAIT_INTERVAL=0.5
 
 usage() {
     echo "Usage: niri-workspace <save|close|save-close|restore|list> [name]"
@@ -82,6 +84,20 @@ find_desktop_file() {
     return 1
 }
 
+launch_app() {
+    local app_id="$1" desktop_file="$2"
+    if [[ -n "$desktop_file" && "$desktop_file" != "null" && -f "$desktop_file" ]]; then
+        local desktop_id
+        desktop_id=$(basename "$desktop_file")
+        echo "  Launching $app_id via $desktop_id"
+        gtk-launch "$desktop_id" &>/dev/null &
+    else
+        echo "  Launching $app_id directly"
+        "$app_id" &>/dev/null &
+    fi
+    disown
+}
+
 cmd_save() {
     local label="${1:-}"
     local ws_info ws_id ws_idx ws_name
@@ -103,30 +119,43 @@ cmd_save() {
         return 0
     fi
 
-    # Group by app_id with count
-    local app_ids
-    app_ids=$(echo "$windows" | jq -r '[.[].app_id // empty] | unique | .[]')
+    # Build per-window entries with layout data, sorted by column then tile position
+    local entries
+    entries=$(echo "$windows" | jq '[
+        .[] |
+        {
+            app_id: (.app_id // ""),
+            is_floating: .is_floating,
+            column_index: (.layout.pos_in_scrolling_layout[0] // null),
+            tile_index: (.layout.pos_in_scrolling_layout[1] // null),
+            width: (.layout.tile_size[0] // null),
+            height: (.layout.tile_size[1] // null),
+            floating_x: (if .is_floating then (.layout.tile_pos_in_workspace_view[0] // null) else null end),
+            floating_y: (if .is_floating then (.layout.tile_pos_in_workspace_view[1] // null) else null end)
+        }
+    ] | sort_by([.column_index // 9999, .tile_index // 9999])')
 
-    local entries="[]"
+    # Resolve desktop files for each unique app_id
+    local app_ids
+    app_ids=$(echo "$entries" | jq -r '[.[].app_id] | unique | .[]')
+
+    # Build a desktop file lookup map as JSON
+    local desktop_map="{}"
     while IFS= read -r app_id; do
         [[ -z "$app_id" ]] && continue
         local desktop_file=""
         desktop_file=$(find_desktop_file "$app_id" 2>/dev/null) || true
-
-        local app_count is_floating
-        app_count=$(echo "$windows" | jq --arg aid "$app_id" '[.[] | select(.app_id == $aid)] | length')
-        is_floating=$(echo "$windows" | jq --arg aid "$app_id" '[.[] | select(.app_id == $aid)][0].is_floating')
-
-        entries=$(echo "$entries" | jq \
-            --arg app_id "$app_id" \
-            --arg desktop_file "$desktop_file" \
-            --argjson is_floating "$is_floating" \
-            --argjson count "$app_count" \
-            '. + [{"app_id": $app_id, "desktop_file": $desktop_file, "is_floating": $is_floating, "count": $count}]')
+        desktop_map=$(echo "$desktop_map" | jq --arg aid "$app_id" --arg df "$desktop_file" '. + {($aid): $df}')
     done <<< "$app_ids"
 
-    echo "$entries" | jq '.' > "$DATA_DIR/$label.json"
-    echo "Saved $count windows ($(echo "$entries" | jq 'length') unique apps) to $label"
+    # Add desktop_file to each entry
+    entries=$(echo "$entries" | jq --argjson dm "$desktop_map" '[
+        .[] | . + {desktop_file: ($dm[.app_id] // "")}
+    ]')
+
+    # Wrap in new format object
+    jq -n --argjson windows "$entries" '{"windows": $windows}' > "$DATA_DIR/$label.json"
+    echo "Saved $count windows to $label"
 }
 
 cmd_close() {
@@ -158,11 +187,219 @@ cmd_close() {
     echo "Closed ${#id_array[@]} windows"
 }
 
+# Wait for windows to appear on the current workspace, matching expected app_ids.
+# Writes matched window IDs (one per line, in save-order) to stdout.
+# Args: ws_id expected_count app_ids_json (JSON array of app_ids in save order)
+wait_for_windows() {
+    local ws_id="$1" expected="$2" app_ids_json="$3"
+    local elapsed=0
+
+    while (( $(echo "$elapsed < $WAIT_TIMEOUT" | bc -l) )); do
+        sleep "$WAIT_INTERVAL"
+        elapsed=$(echo "$elapsed + $WAIT_INTERVAL" | bc -l)
+
+        local current
+        current=$(niri msg -j windows | jq --argjson ws_id "$ws_id" '[.[] | select(.workspace_id == $ws_id)]')
+        local current_count
+        current_count=$(echo "$current" | jq 'length')
+
+        if [[ "$current_count" -ge "$expected" ]]; then
+            # Match windows to saved entries by app_id greedily
+            # Output: for each saved entry (in order), the matched window id
+            echo "$current" | jq -r --argjson expected "$app_ids_json" '
+                . as $windows |
+                reduce range(0; $expected | length) as $i (
+                    {matched: [], used: []};
+                    ($expected[$i]) as $want_aid |
+                    ([$windows[] | select(.app_id == $want_aid) | .id] - .used) as $available |
+                    if ($available | length) > 0 then
+                        .matched += [$available[0]] |
+                        .used += [$available[0]]
+                    else
+                        .matched += [null]
+                    end
+                ) | .matched[]'
+            return 0
+        fi
+    done
+
+    echo "Warning: timed out waiting for windows (got $(echo "$current" | jq 'length')/$expected)" >&2
+    # Return whatever we have, best-effort match
+    local current
+    current=$(niri msg -j windows | jq --argjson ws_id "$ws_id" '[.[] | select(.workspace_id == $ws_id)]')
+    echo "$current" | jq -r --argjson expected "$app_ids_json" '
+        . as $windows |
+        reduce range(0; $expected | length) as $i (
+            {matched: [], used: []};
+            ($expected[$i]) as $want_aid |
+            ([$windows[] | select(.app_id == $want_aid) | .id] - .used) as $available |
+            if ($available | length) > 0 then
+                .matched += [$available[0]] |
+                .used += [$available[0]]
+            else
+                .matched += [null]
+            end
+        ) | .matched[]'
+    return 1
+}
+
+apply_layout() {
+    local entries="$1" matched_ids_str="$2"
+
+    # Convert matched IDs string to array
+    local matched_ids=()
+    while IFS= read -r id; do
+        matched_ids+=("$id")
+    done <<< "$matched_ids_str"
+
+    local count
+    count=$(echo "$entries" | jq 'length')
+
+    # Phase 1: Set floating/tiling state and move floating windows
+    for i in $(seq 0 $((count - 1))); do
+        local wid="${matched_ids[$i]:-null}"
+        [[ "$wid" == "null" || -z "$wid" ]] && continue
+
+        local is_floating
+        is_floating=$(echo "$entries" | jq -r ".[$i].is_floating")
+
+        if [[ "$is_floating" == "true" ]]; then
+            # Ensure window is floating
+            niri msg action move-window-to-floating --id "$wid" 2>/dev/null || true
+            sleep 0.1
+
+            local fx fy
+            fx=$(echo "$entries" | jq -r ".[$i].floating_x // empty")
+            fy=$(echo "$entries" | jq -r ".[$i].floating_y // empty")
+            if [[ -n "$fx" && -n "$fy" ]]; then
+                niri msg action move-floating-window --id "$wid" -x "$fx" -y "$fy" 2>/dev/null || true
+            fi
+
+            local w h
+            w=$(echo "$entries" | jq -r ".[$i].width // empty")
+            h=$(echo "$entries" | jq -r ".[$i].height // empty")
+            if [[ -n "$w" ]]; then
+                niri msg action set-window-width --id "$wid" "${w%.*}" 2>/dev/null || true
+            fi
+            if [[ -n "$h" ]]; then
+                niri msg action set-window-height --id "$wid" "${h%.*}" 2>/dev/null || true
+            fi
+        fi
+    done
+
+    # Phase 2: Group tiled windows into columns
+    # Build column structure: column_index -> list of (save_index, window_id, tile_index)
+    local columns_json
+    columns_json=$(echo "$entries" | jq -r --argjson ids "$(printf '%s\n' "${matched_ids[@]}" | jq -R . | jq -s .)" '
+        [range(0; length)] |
+        map(
+            . as $i |
+            {
+                save_idx: $i,
+                wid: ($ids[$i] // "null"),
+                column_index: (input_line_number // 0),
+                tile_index: 0
+            }
+        )' 2>/dev/null || echo "[]")
+
+    # Get unique column indices for tiled windows (sorted)
+    local col_indices
+    col_indices=$(echo "$entries" | jq -r '[
+        range(0; length) |
+        . as $i |
+        select(input_line_number // false | not)
+    ]' 2>/dev/null || echo "[]")
+
+    # Simpler approach: process tiled windows column by column
+    local tiled_columns
+    tiled_columns=$(echo "$entries" | jq -r '
+        [range(0; length)] |
+        map(select(. as $i | input_line_number // false | not))
+    ' 2>/dev/null || echo "[]")
+
+    # Get sorted unique column indices for tiled windows
+    local unique_cols
+    unique_cols=$(echo "$entries" | jq -r '
+        [range(0; length) as $i | select(.[$i].is_floating != true) | .[$i].column_index // empty] | unique | .[]
+    ')
+
+    [[ -z "$unique_cols" ]] && return 0
+
+    # For each column (in order), group windows and set sizes
+    local col_num=0
+    while IFS= read -r col_idx; do
+        [[ -z "$col_idx" ]] && continue
+        col_num=$((col_num + 1))
+
+        # Get save indices for windows in this column, sorted by tile_index
+        local col_windows
+        col_windows=$(echo "$entries" | jq -r --argjson ci "$col_idx" '
+            [range(0; length) as $i | select(.[$i].column_index == $ci and .[$i].is_floating != true) | $i] |
+            sort_by(input_line_number) as $sorted | $sorted[]
+        ' 2>/dev/null || true)
+
+        # Fallback: get indices more simply
+        if [[ -z "$col_windows" ]]; then
+            col_windows=$(echo "$entries" | jq -r --argjson ci "$col_idx" '
+                [to_entries[] | select(.value.column_index == $ci and .value.is_floating != true)] |
+                sort_by(.value.tile_index) | .[].key
+            ')
+        fi
+
+        [[ -z "$col_windows" ]] && continue
+
+        # Read into array
+        local col_win_indices=()
+        while IFS= read -r si; do
+            col_win_indices+=("$si")
+        done <<< "$col_windows"
+
+        # First window in column — focus it
+        local first_idx="${col_win_indices[0]}"
+        local first_wid="${matched_ids[$first_idx]:-null}"
+        [[ "$first_wid" == "null" || -z "$first_wid" ]] && continue
+
+        niri msg action focus-window --id "$first_wid" 2>/dev/null || true
+        sleep 0.1
+
+        # Consume additional windows into this column
+        for si in "${col_win_indices[@]:1}"; do
+            local wid="${matched_ids[$si]:-null}"
+            [[ "$wid" == "null" || -z "$wid" ]] && continue
+
+            niri msg action consume-or-expel-window-right --id "$wid" 2>/dev/null || true
+            sleep 0.1
+        done
+
+        # Set sizes for all windows in this column
+        for si in "${col_win_indices[@]}"; do
+            local wid="${matched_ids[$si]:-null}"
+            [[ "$wid" == "null" || -z "$wid" ]] && continue
+
+            local w h
+            w=$(echo "$entries" | jq -r ".[$si].width // empty")
+            h=$(echo "$entries" | jq -r ".[$si].height // empty")
+            if [[ -n "$w" ]]; then
+                niri msg action set-window-width --id "$wid" "${w%.*}" 2>/dev/null || true
+            fi
+            if [[ -n "$h" ]]; then
+                niri msg action set-window-height --id "$wid" "${h%.*}" 2>/dev/null || true
+            fi
+        done
+
+        # Move column to correct position
+        niri msg action focus-window --id "$first_wid" 2>/dev/null || true
+        niri msg action move-column-to-index "$col_num" 2>/dev/null || true
+        sleep 0.05
+    done <<< "$unique_cols"
+}
+
 cmd_restore() {
     local label="${1:-}"
+    local ws_id ws_idx ws_name
+    read -r ws_id ws_idx ws_name <<< "$(get_current_workspace)"
+
     if [[ -z "$label" ]]; then
-        local ws_idx ws_name
-        read -r _ ws_idx ws_name <<< "$(get_current_workspace)"
         label=$(get_workspace_label "$ws_idx" "$ws_name")
     fi
 
@@ -173,35 +410,72 @@ cmd_restore() {
         exit 1
     fi
 
+    local data
+    data=$(cat "$file")
+
+    # Detect format: new format has "windows" key, old format is a plain array
+    local has_layout=false
+    if echo "$data" | jq -e '.windows' &>/dev/null; then
+        has_layout=true
+    fi
+
+    if [[ "$has_layout" == "false" ]]; then
+        # Legacy format: plain array of {app_id, desktop_file, is_floating, count}
+        local entries="$data"
+        local count
+        count=$(echo "$entries" | jq 'length')
+        echo "Restoring $count apps (legacy format, no layout)..."
+
+        for i in $(seq 0 $((count - 1))); do
+            local app_id desktop_file app_count
+            app_id=$(echo "$entries" | jq -r ".[$i].app_id")
+            desktop_file=$(echo "$entries" | jq -r ".[$i].desktop_file")
+            app_count=$(echo "$entries" | jq -r ".[$i].count // 1")
+
+            for _ in $(seq 1 "$app_count"); do
+                launch_app "$app_id" "$desktop_file"
+            done
+        done
+
+        rm "$file"
+        echo "Done"
+        return
+    fi
+
+    # New format with layout
     local entries
-    entries=$(cat "$file")
+    entries=$(echo "$data" | jq '.windows')
     local count
     count=$(echo "$entries" | jq 'length')
 
-    echo "Restoring $count apps..."
+    echo "Restoring $count windows with layout..."
 
+    # Launch all apps
     for i in $(seq 0 $((count - 1))); do
-        local app_id desktop_file app_count
+        local app_id desktop_file
         app_id=$(echo "$entries" | jq -r ".[$i].app_id")
         desktop_file=$(echo "$entries" | jq -r ".[$i].desktop_file")
-        app_count=$(echo "$entries" | jq -r ".[$i].count // 1")
-
-        for _ in $(seq 1 "$app_count"); do
-            if [[ -n "$desktop_file" && "$desktop_file" != "null" && -f "$desktop_file" ]]; then
-                local desktop_id
-                desktop_id=$(basename "$desktop_file")
-                echo "  Launching $app_id via $desktop_id"
-                gtk-launch "$desktop_id" &>/dev/null &
-            else
-                echo "  Launching $app_id directly"
-                "$app_id" &>/dev/null &
-            fi
-            disown
-        done
+        launch_app "$app_id" "$desktop_file"
     done
 
+    # Build expected app_ids array (in save order) for matching
+    local app_ids_json
+    app_ids_json=$(echo "$entries" | jq '[.[].app_id]')
+
+    # Wait for windows to appear and get matched IDs
+    echo "  Waiting for windows to appear..."
+    local matched_ids_str
+    matched_ids_str=$(wait_for_windows "$ws_id" "$count" "$app_ids_json") || true
+
+    if [[ -n "$matched_ids_str" ]]; then
+        echo "  Applying layout..."
+        apply_layout "$entries" "$matched_ids_str"
+        echo "Done"
+    else
+        echo "  Could not match windows, skipping layout"
+    fi
+
     rm "$file"
-    echo "Done"
 }
 
 cmd_list_raw() {
@@ -226,11 +500,17 @@ cmd_list() {
         found=true
         local name
         name=$(basename "$f" .json)
-        local count
-        count=$(jq 'length' "$f")
-        local apps
-        apps=$(jq -r '.[].app_id' "$f" | paste -sd, -)
-        echo "  $name ($count apps): $apps"
+
+        # Handle both new and old format
+        local count apps
+        if jq -e '.windows' "$f" &>/dev/null; then
+            count=$(jq '.windows | length' "$f")
+            apps=$(jq -r '.windows | [.[].app_id] | unique | join(",")' "$f")
+        else
+            count=$(jq 'length' "$f")
+            apps=$(jq -r '.[].app_id' "$f" | paste -sd, -)
+        fi
+        echo "  $name ($count windows): $apps"
     done
 
     if ! $found; then
